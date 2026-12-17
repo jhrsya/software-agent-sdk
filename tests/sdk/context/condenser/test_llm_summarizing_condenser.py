@@ -21,13 +21,23 @@ from openhands.sdk.context.condenser.llm_summarizing_condenser import (
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationRequest
-from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.event.llm_convertible import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.llm import (
     LLM,
     LLMResponse,
     Message,
+    MessageToolCall,
     MetricsSnapshot,
     TextContent,
+)
+from openhands.tools.file_editor.definition import (
+    FileEditorAction,
+    FileEditorObservation,
 )
 
 
@@ -242,6 +252,74 @@ def test_get_condensation_with_previous_summary(mock_llm: LLM) -> None:
     assert (
         "Previous summary content" in events_text or "<PREVIOUS SUMMARY>" in events_text
     )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "expected", ["previous-summary-tail", "file_editor", "/work/notes.py"]
+)
+async def test_repeated_condensation_preserves_summary_and_tool_input(
+    mock_llm: LLM, asynchronous: bool, expected: str
+) -> None:
+    summary = "Earlier observations. " * 40 + "previous-summary-tail"
+    cast(Any, mock_llm).set_mock_response_content(summary)
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_size=10, keep_first=2)
+
+    async def condense(history: list[Event]) -> Condensation:
+        view = View.from_events(history)
+        result = (
+            await condenser.acondense(view)
+            if asynchronous
+            else condenser.condense(view)
+        )
+        assert isinstance(result, Condensation)
+        return result
+
+    history: list[Event] = [
+        _system_prompt_event(),
+        *[message_event(f"Event {i}") for i in range(10)],
+    ]
+    first = await condense(history)
+    assert first.summary == summary
+    history.append(first)
+
+    tool_call = MessageToolCall(
+        id="call-read",
+        name="file_editor",
+        arguments='{"command":"view","path":"/work/notes.py"}',
+        origin="completion",
+    )
+    action = ActionEvent(
+        thought=[],
+        action=FileEditorAction(command="view", path="/work/notes.py"),
+        tool_name=tool_call.name,
+        tool_call_id=tool_call.id,
+        tool_call=tool_call,
+        llm_response_id="response-read",
+    )
+    observation = ObservationEvent(
+        action_id=action.id,
+        tool_name=tool_call.name,
+        tool_call_id=tool_call.id,
+        observation=FileEditorObservation(command="view", content=[]),
+    )
+    history.extend(
+        [action, observation, *[message_event("Continue") for _ in range(12)]]
+    )
+    second = await condense(history)
+    assert action.id in second.forgotten_event_ids
+
+    generate = mock_llm.agenerate if asynchronous else mock_llm.generate
+    events_text = (
+        cast(MagicMock, generate).call_args.kwargs["messages"][1].content[0].text
+    )
+    # A tool name also appears on the observation, so check it specifically on
+    # the action's event block rather than anywhere in the prompt.
+    if expected == "file_editor":
+        events_text = next(
+            part for part in events_text.split("</EVENT>") if "ActionEvent" in part
+        )
+    assert expected in events_text
 
 
 def test_invalid_config(mock_llm: LLM) -> None:
@@ -1186,6 +1264,56 @@ async def test_ahard_context_reset_preserves_leading_system_prompt(
     assert events[0].id not in result.forgotten_event_ids
     messages = _applied_messages(result, view)
     assert messages[0].role == "system"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_hard_reset_retry_budget_uses_rendered_summary(
+    mock_llm: LLM, asynchronous: bool
+) -> None:
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm,
+        hard_context_reset_max_retries=3,
+        hard_context_reset_context_scaling=0.5,
+    )
+    forgotten = message_event("First event")
+    summary = "start-" + "a" * 2_000 + "-end"
+    history: list[Event] = [
+        _system_prompt_event(),
+        forgotten,
+        Condensation(
+            forgotten_event_ids={forgotten.id},
+            summary=summary,
+            summary_offset=1,
+            llm_response_id="earlier-summary",
+        ),
+    ]
+    view = View.from_events(history)
+
+    generate = cast(
+        MagicMock, mock_llm.agenerate if asynchronous else mock_llm.generate
+    )
+    generate.side_effect = [
+        RuntimeError("context window exceeded"),
+        RuntimeError("context window exceeded"),
+        generate.return_value,
+    ]
+    result = (
+        await condenser.ahard_context_reset(view)
+        if asynchronous
+        else condenser.hard_context_reset(view)
+    )
+    assert isinstance(result, Condensation)
+
+    prompts = [
+        call.kwargs["messages"][1].content[0].text for call in generate.call_args_list
+    ]
+    assert len(prompts) == 3
+    assert summary in prompts[0]
+    assert summary not in prompts[1]
+    assert len(prompts[0]) > len(prompts[1]) > len(prompts[2])
+    # The first retry should be about half the full rendered summary, not half
+    # the 500-character display preview.
+    assert prompts[1].count("a") > 800
 
 
 def test_condensation_with_keep_first_zero_keeps_system_first(mock_llm: LLM) -> None:

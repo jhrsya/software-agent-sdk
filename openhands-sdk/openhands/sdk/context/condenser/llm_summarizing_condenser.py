@@ -18,7 +18,7 @@ from openhands.sdk.context.prompts import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
-from openhands.sdk.event.llm_convertible import SystemPromptEvent
+from openhands.sdk.event.llm_convertible import ActionEvent, SystemPromptEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
@@ -26,6 +26,16 @@ from openhands.sdk.utils import maybe_truncate
 
 
 logger = get_logger(__name__)
+
+
+def _condensation_event_text(event: LLMConvertibleEvent) -> str:
+    """Keep information needed for the next summary out of display-only limits."""
+    if isinstance(event, CondensationSummaryEvent):
+        return f"Previous summary:\n{event.summary}"
+    if isinstance(event, ActionEvent):
+        call = event.tool_call
+        return f"{event}\n  Tool: {call.name}\n  Arguments: {call.arguments}"
+    return str(event)
 
 
 def _leading_system_prompt_index(events: Sequence[LLMConvertibleEvent]) -> int | None:
@@ -250,7 +260,10 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         # Convert events to strings for the template
         event_strings = [
-            maybe_truncate(str(forgotten_event), truncate_after=max_event_str_length)
+            maybe_truncate(
+                _condensation_event_text(forgotten_event),
+                truncate_after=max_event_str_length,
+            )
             for forgotten_event in forgotten_events
         ]
 
@@ -405,7 +418,13 @@ class LLMSummarizingCondenser(RollingCondenser):
                 # If we haven't set a max_event_str_length yet, set it as the largest
                 # event string length.
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(event)) for event in view.events)
+                    max_event_str_length = max(
+                        (
+                            len(_condensation_event_text(event))
+                            for event in forgotten_events
+                        ),
+                        default=1,
+                    )
 
                 # Since the summarization failed, reduce the max_event_str_length by 20%
                 assert max_event_str_length is not None
@@ -472,7 +491,9 @@ class LLMSummarizingCondenser(RollingCondenser):
         assert len(forgotten_events) > 0, "No events to condense."
 
         event_strings = [
-            maybe_truncate(str(fe), truncate_after=max_event_str_length)
+            maybe_truncate(
+                _condensation_event_text(fe), truncate_after=max_event_str_length
+            )
             for fe in forgotten_events
         ]
 
@@ -555,7 +576,13 @@ class LLMSummarizingCondenser(RollingCondenser):
                 )
             except Exception as e:
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(ev)) for ev in view.events)
+                    max_event_str_length = max(
+                        (
+                            len(_condensation_event_text(event))
+                            for event in forgotten_events
+                        ),
+                        default=1,
+                    )
                 assert max_event_str_length is not None
                 max_event_str_length = int(
                     max_event_str_length * self.hard_context_reset_context_scaling
